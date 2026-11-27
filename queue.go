@@ -177,6 +177,9 @@ func (q *Queue) initSchema() error {
 	if err := q.addJobID(); err != nil {
 		return fmt.Errorf("failed to add job_id: %w", err)
 	}
+	if err := q.addOwner(); err != nil {
+		return fmt.Errorf("failed to add owner: %w", err)
+	}
 	if err := q.initSidecars(); err != nil {
 		return fmt.Errorf("failed to create outcome tables: %w", err)
 	}
@@ -315,10 +318,11 @@ func (q *Queue) prepare() (err error) {
 	pendingFast := fmt.Sprintf("SELECT id FROM %s WHERE status = 'pending' ORDER BY %s", q.table, q.order)
 	gate := fmt.Sprintf("CASE WHEN EXISTS (SELECT 1 FROM %s WHERE key = 'paused_at') OR EXISTS (SELECT 1 FROM %s WHERE expires_at > ?) THEN 0 ELSE %%s END", q.meta, q.cancelled)
 
-	// fin ends a processing row: deleted, or kept with its end as status
-	finKnown := fmt.Sprintf("DELETE FROM %s WHERE id = ? AND status = 'processing'", q.table)
+	// fin ends a processing row this process claimed: deleted, or kept with
+	// its end as status. A row another owner took since is not touched.
+	finKnown := fmt.Sprintf("DELETE FROM %s WHERE id = ? AND status = 'processing' AND owner = ?", q.table)
 	if !q.removeOnComplete {
-		finKnown = fmt.Sprintf("UPDATE %s SET status = ?, ack = 1, updated_at = ? WHERE id = ? AND status = 'processing'", q.table)
+		finKnown = fmt.Sprintf("UPDATE %s SET status = ?, ack = 1, updated_at = ? WHERE id = ? AND status = 'processing' AND owner = ?", q.table)
 	}
 	fin := finKnown + " RETURNING job_id, data"
 
@@ -331,7 +335,7 @@ func (q *Queue) prepare() (err error) {
 		// backstop; its target is the job_id index alone, so a NOT NULL or
 		// any other failure still errors; it must repeat the index's WHERE
 		{&q.insert, fmt.Sprintf("INSERT INTO %[1]s (%[2]s) SELECT %[3]s WHERE NOT EXISTS (SELECT 1 FROM %[1]s WHERE job_id = ?4) ON CONFLICT (job_id) WHERE job_id IS NOT NULL DO NOTHING", q.table, cols, vals)},
-		{&q.claim, fmt.Sprintf("UPDATE %s SET status = 'processing', updated_at = ? WHERE id IN (%s LIMIT ?) RETURNING %s", q.table, pending, returning)},
+		{&q.claim, fmt.Sprintf("UPDATE %s SET status = 'processing', owner = ?, updated_at = ? WHERE id IN (%s LIMIT ?) RETURNING %s", q.table, pending, returning)},
 		{&q.pop, fmt.Sprintf("DELETE FROM %s WHERE id IN (%s LIMIT 1) RETURNING data, job_id", q.table, pending)},
 		{&q.popFast, fmt.Sprintf("DELETE FROM %s WHERE id IN (%s LIMIT %s) RETURNING data, job_id", q.table, pendingFast, fmt.Sprintf(gate, "1"))},
 		{&q.idle, fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE key = 'paused_at'), EXISTS (SELECT 1 FROM %s WHERE status = 'pending')", q.meta, q.table)},
@@ -352,7 +356,7 @@ func (q *Queue) prepare() (err error) {
 	}{
 		// A NULL job_id never conflicts: a plain add steps the mark once
 		{&q.insertPlain, fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", q.table, cols, vals)},
-		{&q.claimFast, fmt.Sprintf("UPDATE %s SET status = 'processing', updated_at = ? WHERE id IN (%s LIMIT %s) RETURNING %s", q.table, pendingFast, fmt.Sprintf(gate, "?"), returning)},
+		{&q.claimFast, fmt.Sprintf("UPDATE %s SET status = 'processing', owner = ?, updated_at = ? WHERE id IN (%s LIMIT %s) RETURNING %s", q.table, pendingFast, fmt.Sprintf(gate, "?"), returning)},
 		{&q.finKnown, finKnown},
 		{&q.countCapped, fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE status = 'pending' LIMIT %d)", q.table, remainingCap)},
 	} {
@@ -375,18 +379,6 @@ func (q *Queue) closeStmts() {
 		&q.popFast, &q.idle, &q.byIDs} {
 		l.close()
 	}
-}
-
-// requeueNoAck puts rows left in processing without an ack back to pending
-func (q *Queue) requeueNoAck() error {
-	q.f.mu.Lock()
-	defer q.f.mu.Unlock()
-
-	_, err := q.f.db.Exec(
-		fmt.Sprintf("UPDATE %s SET status = 'pending', updated_at = ? WHERE status = 'processing' AND ack = 0", q.table),
-		time.Now().UTC(),
-	)
-	return err
 }
 
 // hasColumn reports whether the table has a column with the given name
@@ -587,7 +579,10 @@ func (q *Queue) pushWorkflow(item []byte, priority int, id string) error {
 func (q *Queue) claimN(n int) (out []claimed, capped, refused bool, err error) {
 	g := q.pz.gen.Load()
 	q.f.mu.Lock()
-	out, capped, refused, err = q.claimGated(n)
+	// The owner row is live before a row carries the owner
+	if err = q.f.beat(); err == nil {
+		out, capped, refused, err = q.claimGated(n)
+	}
 	q.f.mu.Unlock()
 	if refused {
 		q.refused(g)
@@ -686,7 +681,7 @@ func (q *Queue) claimGated(n int) (out []claimed, capped, refused bool, err erro
 // is the live-mark time a fast claim takes. The caller holds the write
 // mutex
 func (q *Queue) claimRows(claim *sql.Stmt, n int, mark ...any) ([]claimed, error) {
-	rows, err := claim.Query(append(append([]any{time.Now().UTC()}, mark...), n)...)
+	rows, err := claim.Query(append(append([]any{q.f.owner, time.Now().UTC()}, mark...), n)...)
 	if err != nil {
 		return nil, err
 	}
@@ -976,9 +971,9 @@ func (q *Queue) bump(tx *sql.Tx, key string) (bool, error) {
 // one statement: in tx, or autocommit with a nil tx. Reports whether the
 // row was processing.
 func (q *Queue) endKnown(tx *sql.Tx, id int64, state contract.JobState, now time.Time) (bool, error) {
-	args := []any{id}
+	args := []any{id, q.f.owner}
 	if !q.removeOnComplete {
-		args = []any{string(state), now.UTC(), id}
+		args = []any{string(state), now.UTC(), id, q.f.owner}
 	}
 	stmt := q.finKnown
 	if tx != nil {
@@ -995,16 +990,17 @@ func (q *Queue) endKnown(tx *sql.Tx, id int64, state contract.JobState, now time
 // end finishes processing row id with state, in tx: the row is deleted or
 // kept with state as status, and a job with a Job ID gets its outcome
 // record. known: jobID is the row's ("" none), so the row is not read
-// back. Reports whether the row was processing.
+// back. Reports whether the row was processing under this process's
+// owner id.
 func (q *Queue) end(tx *sql.Tx, id int64, jobID string, known bool, state contract.JobState, reason string, result []byte, now time.Time) (bool, error) {
 	if known {
 		if ok, err := q.endKnown(tx, id, state, now); !ok || err != nil {
 			return false, err
 		}
 	} else {
-		args := []any{id}
+		args := []any{id, q.f.owner}
 		if !q.removeOnComplete {
-			args = []any{string(state), now.UTC(), id}
+			args = []any{string(state), now.UTC(), id, q.f.owner}
 		}
 		var (
 			once sql.NullString

@@ -35,7 +35,8 @@ func TestTotalsDerived(t *testing.T) {
 			}
 			_, d := pop(t, q)
 			_, e := pop(t, other)
-			if !other.Acknowledge(d) || !q.Reject(e, "x") {
+			// Each process finishes its own claim: a finish matches the owner
+			if !q.Acknowledge(d) || !other.Reject(e, "x") {
 				t.Fatal("finish failed")
 			}
 
