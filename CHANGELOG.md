@@ -102,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- README is a landing page (184 lines, was 513). Reference moved to godoc (new package doc), `docs/design.md` and `UPGRADING.md`.
 - `WatchOutcome` no longer starts a goroutine and query per call: the poll goroutine reads all pending IDs in one query, woken at once. The poll reads each new record once, not twice. A watch started during a poll could be skipped by it for good (its `Wait` hung); now it is read again.
 - `Acknowledge`, `Reject` and every other finish match the owner: one for an item another process took since returns false. (#28)
 - Known limit: a process that froze past the timeout and claimed the same item again can end the second run with the first run's ack. No attempt counter. (#28)

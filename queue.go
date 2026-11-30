@@ -447,8 +447,8 @@ func (q *Queue) finishDirect(ackID string, state contract.JobState, reason strin
 	return found, tx.Commit()
 }
 
-// Enqueue adds an item to the queue
-// Returns true if the operation was successful
+// Enqueue adds an item to the queue. It returns false when the item is not a
+// value database/sql stores, or the queue is closed.
 func (q *Queue) Enqueue(item any) bool {
 	return q.enqueue(item, 0, "")
 }
@@ -830,7 +830,9 @@ func popRow(pop *sql.Stmt, args ...any) (data []byte, once sql.NullString, err e
 }
 
 // DequeueWithAckId moves the next item to processing and returns it with its
-// acknowledgment ID, the row id in decimal
+// acknowledgment ID, the row id in decimal. The item stays processing until a
+// finish; if this process dies first, it goes back to pending after the
+// heartbeat timeout (see WithHeartbeatTimeout).
 func (q *Queue) DequeueWithAckId() (any, bool, string) {
 	if q.closed.Load() {
 		return nil, false, ""
@@ -886,7 +888,8 @@ func (q *Queue) DequeueBatchWithAckIds(items []any, ackIDs []string) (n, remaini
 
 // Acknowledge marks a processing item as completed, deleting it unless
 // WithRemoveOnComplete(false) is set, in the file's next group commit round
-// Returns true only if exactly one processing row had this ack ID
+// Returns true only if exactly one processing row had this ack ID and this
+// process's owner id: an item another process took since returns false.
 func (q *Queue) Acknowledge(ackID string) bool {
 	return q.finish(ackID, contract.JobCompleted, "", nil)
 }
@@ -1178,7 +1181,9 @@ func (q *Queue) workflowTags(tx *sql.Tx) ([]wfItemTag, error) {
 }
 
 // Close closes the queue and drops its outcome watches and OnCancel hooks
-// without calling them. The database file stays open for the Queues.
+// without calling them. Later Enqueue and Dequeue calls fail, for every holder
+// of this handle; Acknowledge and the other finishes still work, so running
+// jobs can end. The database file stays open for the Queues.
 func (q *Queue) Close() error {
 	q.closed.Store(true)
 	q.w.close()
