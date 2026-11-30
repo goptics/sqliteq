@@ -122,7 +122,10 @@ func queueID(path, name string, priority bool) string {
 	return "sqliteq:" + hex.EncodeToString(sum[:4]) + ":" + kind + ":" + foldName(name)
 }
 
-// QueueID implements contract.QueueInspector (see queueID).
+// QueueID implements contract.QueueInspector: sqliteq:<h>:fifo:<name> or
+// sqliteq:<h>:prio:<name>, name in lower case, <h> the first 8 hex digits
+// of the SHA-256 of the file's resolved path. Every process on the file gets
+// the same ID; a file reached through two paths gets two.
 func (q *Queue) QueueID() string {
 	return q.id
 }
