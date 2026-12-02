@@ -117,7 +117,7 @@ defer worker.WaitAndStop()
 worker.WithQueue(q).Add("hello")
 ```
 
-Outcome, cancel, pause and inspection then work through VarMQ and its REST API. Needs VarMQ newer than v1.10.0 (unreleased; use VarMQ `main` until the next release).
+Outcome, cancel, pause and inspection then work through VarMQ and its REST API. Needs VarMQ v1.11.0 or later.
 
 ### Workflows
 
