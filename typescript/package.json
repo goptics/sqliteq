@@ -1,0 +1,41 @@
+{
+  "name": "@goptics/sqliteq",
+  "version": "0.0.0",
+  "description": "SQLite-backed FIFO and priority queues for TypeScript, and the storage adapter for @goptics/varmq. The TypeScript port of Go's sqliteq; shares database files with it.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goptics/sqliteq.git",
+    "directory": "typescript"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "test:node": "tsc -p tsconfig.test.json && node --no-warnings=ExperimentalWarning --test \".test-build/tests/**/*.test.js\"",
+    "test:bun": "tsc -p tsconfig.test.json && bun test --cwd .test-build",
+    "test": "npm run test:node && npm run test:bun"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.13.0",
+    "bun": ">=1.4.4"
+  },
+  "author": "Fahim Faisaal"
+}
