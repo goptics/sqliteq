@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto"
 import { mkdirSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve as absPath } from "node:path"
-import { openDb } from "./driver.ts"
+import { openDb, patiently } from "./driver.ts"
 import { drain, type OpenFile } from "./file.ts"
 import { checkName, foldName } from "./names.ts"
+import { handBack, startLoop, stopLoop, sweep } from "./owner.ts"
 import { PriorityQueue, Queue } from "./queue.ts"
 
 export { queueId } from "./names.ts"
@@ -146,38 +147,61 @@ function acquire(path: string, root: string, pages: number, heartbeatMs: number)
     f.refs++
     return f
   }
-  const file: OpenFile = {
+  const file = newFile(path, root, pages, heartbeatMs)
+  registry.set(path, file)
+  return file
+}
+
+/** @internal A file under a new owner id, holding one reference; not in the registry. */
+export function newFile(path: string, root: string, pages: number, heartbeatMs: number): OpenFile {
+  return {
     key: path,
-    scope,
+    scope: "sqliteq:" + root,
     db: openDb(path, pages),
     pages,
     heartbeatMs,
     refs: 1,
     handles: new Map(),
-    // ponytail: no heartbeat row or sweep for this owner yet (phase 2)
     owner: randomBytes(8).toString("hex"),
     closed: false,
     ops: [],
     flushing: false,
     rounds: 0,
+    claimed: false,
+    lastBeat: 0,
+    seen: false,
+    seenMoved: 0,
+    recovered: new Set(),
+    loop: null,
+    sweeping: false,
   }
-  registry.set(path, file)
-  return file
 }
 
-// Drops one reference; the last one closes the handles, the database and the entry.
-function release(f: OpenFile): void {
+/**
+ * @internal Drops one reference; the last one closes the handles, lands the
+ * writes queued this turn, stops the sweep, hands this owner's unacked rows
+ * back, and closes the database and the entry.
+ */
+export function release(f: OpenFile): void {
   if (--f.refs > 0) return
   if (registry.get(f.key) === f) registry.delete(f.key)
+  if (f.closed) return // closed under it (a test's kill)
   for (const h of f.handles.values()) h.close()
   drain(f) // writes queued this turn still land
+  stopLoop(f)
+  handBack(f)
   f.closed = true
   f.db.close()
 }
 
-// The handle for name in the file: the open one, or a new one (also when
-// the held one was closed, on the same table, as first named).
-function openHandle(file: OpenFile, name: string, priority: boolean, removeOnComplete: boolean): Queue {
+/**
+ * @internal The handle for name in the file: the open one, or a new one
+ * (also when the held one was closed, on the same table, as first named). A
+ * table's first open sweeps it before the handle is handed out: rows of dead
+ * owners, and processing rows an older version left with no owner, go back
+ * to pending. The first table starts the file's sweep loop.
+ */
+export function openHandle(file: OpenFile, name: string, priority: boolean, removeOnComplete: boolean): Queue {
   const key = foldName(name)
   // Indexes, side tables and triggers are named <name>__sqliteq_*
   if (key.includes("__sqliteq_")) throw new Error(`sqliteq: queue name "${name}" must not contain __sqliteq_`)
@@ -198,6 +222,20 @@ function openHandle(file: OpenFile, name: string, priority: boolean, removeOnCom
   const h = priority
     ? new PriorityQueue(file, name, true, removeOnComplete)
     : new Queue(file, name, false, removeOnComplete)
+  if (!file.recovered.has(key)) {
+    let err: Error | null
+    try {
+      err = patiently(file.db, () => sweep(file, [h], true, false)).err
+    } catch (e) {
+      err = e as Error
+    }
+    if (err) {
+      h.close()
+      throw new Error(`sqliteq: failed to requeue unacknowledged rows: ${err.message}`, { cause: err })
+    }
+    file.recovered.add(key)
+  }
   file.handles.set(key, h)
+  startLoop(file)
   return h
 }

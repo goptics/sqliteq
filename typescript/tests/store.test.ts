@@ -99,11 +99,12 @@ describe("schema", () => {
       const cols = columns(db, "SELECT name FROM pragma_table_info(?)", "work")
       assert.ok(cols.includes("job_id") && cols.includes("owner"))
       const rows = db.prepare(`SELECT id, CAST(data AS TEXT) AS data, status, job_id, owner FROM "work" ORDER BY id`).all()
+      // The first open requeues processing rows with no owner (claimed by an older version), as Go
       assert.deepStrictEqual(rows.map((r) => `${r.id}:${r.data}:${r.status}:${r.job_id}:${r.owner}`), [
         "1:item-1:pending:null:null",
-        "2:item-2:processing:null:null",
+        "2:item-2:pending:null:null",
         "3:item-3:pending:null:null",
-        "4:item-4:processing:null:null",
+        "4:item-4:pending:null:null",
       ])
       assert.strictEqual(db.prepare(`SELECT value FROM "work__sqliteq_meta" WHERE key = 'base'`).get()!.value, 1)
       db.close()

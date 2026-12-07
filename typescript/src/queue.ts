@@ -1,8 +1,9 @@
 import type { StatementSync } from "node:sqlite"
-import { patiently, retryBusy } from "./driver.ts"
+import { patiently, retryBusy, stamp } from "./driver.ts"
 import { write, type OpenFile } from "./file.ts"
 import { quoteIdent as q, queueId } from "./names.ts"
 import { jobIDOf } from "./outcome.ts"
+import { beat } from "./owner.ts"
 import { highMark, initSchema } from "./schema.ts"
 
 /** One item handed out by a dequeue, awaiting acknowledge or reject. */
@@ -22,11 +23,6 @@ const remainingCap = 256
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-
-// created_at / updated_at as Go writes them: 2006-01-02 15:04:05.000+00:00, UTC.
-function stamp(d: Date): string {
-  return d.toISOString().replace("T", " ").replace("Z", "+00:00")
-}
 
 // The row id of an ack id, 0 for none. Only the canonical decimal of a
 // positive id is accepted, so any other spelling acks nothing (Go parseAckID).
@@ -57,7 +53,10 @@ export class Queue {
   readonly name: string
   readonly priority: boolean
   readonly removeOnComplete: boolean
+  /** @internal The quoted table name. */
+  readonly table: string
   #closed = false
+  readonly #hooks = new Set<(paused: boolean) => void>()
   readonly #file: OpenFile
   readonly #sql: Record<SqlKey, string>
   readonly #tables: string[] // table, jobs, cancelled: what purge empties
@@ -76,6 +75,7 @@ export class Queue {
     patiently(file.db, () => initSchema(file.db, name, priority))
 
     const t = q(name)
+    this.table = t
     const jobs = q(name + "__sqliteq_jobs")
     const cancelled = q(name + "__sqliteq_cancelled")
     const meta = q(name + "__sqliteq_meta")
@@ -182,12 +182,13 @@ export class Queue {
   }
 
   // The fast claim: one statement; claims nothing while the pause row or a live cancel mark exists.
-  // ponytail: no beat or sweep before a claim (phase 2): this owner has no heartbeat row, so
-  // a Go process on the same file reads its claimed rows as an orphan's and requeues them.
   async #claim(n: number): Promise<Claimed[]> {
     if (this.#closed) return []
     const rows = await retryBusy(() => {
       if (this.#file.closed) return []
+      // The owner row is live before a row carries the owner. A rerun after
+      // a busy claim finds the beat fresh and skips it
+      beat(this.#file)
       return this.#stmt("claim").all(this.#file.owner, stamp(new Date()), Date.now(), n) as Record<string, unknown>[]
     })
     const out = rows.map((r) => ({
@@ -271,6 +272,53 @@ export class Queue {
       this.#stmt("purge").run(this.name)
       return true
     }, false, () => this.#ids.clear())
+  }
+
+  /** @internal The open file. */
+  get file(): OpenFile {
+    return this.#file
+  }
+
+  /**
+   * fn(false) runs when a sweep put rows back (a dead owner's, or another
+   * process's hand-back), so a bound VarMQ worker reads len() again and
+   * pulls. Returns the cancel. fn must not block.
+   * ponytail: borrows VarMQ's PauseNotifier hook, as Go does; no pause yet
+   * (phase 3 adds pause and calls fn on its changes too). Upgrade path: a
+   * wake interface of its own in VarMQ's contract.
+   */
+  onPauseChange(fn: (paused: boolean) => void): () => void {
+    const h = (p: boolean) => fn(p) // one entry per call, as Go's pointer key
+    this.#hooks.add(h)
+    return () => void this.#hooks.delete(h)
+  }
+
+  /** @internal A sweep put rows back: drop stale handed-out ids, then call the hooks. */
+  wake(): void {
+    if (this.#closed) return
+    this.#prune()
+    for (const h of [...this.#hooks]) if (this.#hooks.has(h)) h(false)
+  }
+
+  // Drops the ids whose rows are not processing under this owner any more:
+  // another process requeued them (this owner's row ran out: a stall), so
+  // they count in pending now and len() must not count them twice. A later
+  // finish of such a row reads it and returns false. By primary key; runs
+  // only on a wake. A failed read keeps the ids: len() overcounts until the
+  // job finishes.
+  #prune(): void {
+    if (this.#ids.size === 0) return
+    try {
+      const held = new Set(
+        this.#file.db
+          .prepare(`SELECT id FROM ${this.table} WHERE id IN (SELECT value FROM json_each(?)) AND status = 'processing' AND owner = ?`)
+          .all(JSON.stringify([...this.#ids.keys()]), this.#file.owner)
+          .map((r) => Number(r.id)),
+      )
+      for (const id of this.#ids.keys()) if (!held.has(id)) this.#ids.delete(id)
+    } catch {
+      // see above
+    }
   }
 
   /**

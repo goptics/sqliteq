@@ -18,6 +18,14 @@ export interface OpenFile {
   flushing: boolean // a flush is scheduled or running
   /** @internal Flush rounds run so far (a round is one commit, or one lone autocommit). */
   rounds: number
+  // Owner and heartbeat (owner.ts)
+  claimed: boolean // the owner row is written
+  lastBeat: number // Unix ms of the last owner row write
+  seen: boolean // seenMoved is set
+  seenMoved: number // the file's __sqliteq_clock.moved at the last sweep
+  recovered: Set<string> // folded queue names whose first-open sweep ran
+  loop: ReturnType<typeof setInterval> | null // the sweep timer
+  sweeping: boolean // a loop sweep is in flight
 }
 
 // The JS form of Go's group commit: one list per file, one flush per loop

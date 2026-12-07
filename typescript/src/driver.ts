@@ -76,3 +76,8 @@ export async function retryBusy<T>(fn: () => T): Promise<T> {
     await new Promise((r) => setTimeout(r, retryStepMs))
   }
 }
+
+// created_at / updated_at as Go writes them: 2006-01-02 15:04:05.000+00:00, UTC.
+export function stamp(d: Date): string {
+  return d.toISOString().replace("T", " ").replace("Z", "+00:00")
+}
