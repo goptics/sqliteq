@@ -632,8 +632,8 @@ describe("another process", () => {
                ids.push(...b.items.map((i) => i.ackId))
                await new Promise((r) => setTimeout(r, 1))
              }
-             console.log(JSON.stringify(ids))
-             qs.close()
+             // exit with no close: a clean close hands the rows back and the parent claims them again
+             process.stdout.write(JSON.stringify(ids) + "\\n", () => process.exit(0))
            })
          })()`,
         { DB: dir, MOD: mod },

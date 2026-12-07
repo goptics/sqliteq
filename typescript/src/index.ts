@@ -1,2 +1,2 @@
-export { open, queueId, Queue, PriorityQueue, Queues } from "./store.ts"
-export type { StoreOptions, QueueOptions, PendingItem, Batch } from "./store.ts"
+export { open, queueId, Queue, PriorityQueue, Queues, JobEndedError } from "./store.ts"
+export type { StoreOptions, QueueOptions, PendingItem, Batch, JobOutcome, OutcomeState } from "./store.ts"

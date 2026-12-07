@@ -1,4 +1,70 @@
-// Job id of a stored row, as Go sqliteq (outcome.go jobIDOf).
+import type { DB } from "./driver.ts"
+
+// Job id of a stored row, and outcome records, as Go sqliteq (outcome.go).
+
+/** How a job ended. */
+export type OutcomeState = "completed" | "failed" | "cancelled"
+
+/** How a job ended: one outcome record. result: the JSON text a result worker left. */
+export interface JobOutcome {
+  id: string
+  state: OutcomeState
+  error?: string
+  result?: string
+}
+
+/**
+ * What cancelJob rejects with for a job whose outcome record shows it ended.
+ * VarMQ's own class of this name is what its handle catches by instanceof.
+ * ponytail: this package has no import of @goptics/varmq yet, so the class
+ * is local and an `instanceof` against VarMQ's fails. Upgrade path: import
+ * the peer's class once the package depends on it.
+ */
+export class JobEndedError extends Error {
+  constructor() {
+    super("varmq: job already ended")
+    this.name = "JobEndedError"
+  }
+}
+
+// Retention (spec 5 defaults); cancelled records count as failed.
+const keepCompleted = 1000
+const keepCompletedAge = 24 * 3600_000
+const keepFailed = 10000
+const keepFailedAge = 7 * 24 * 3600_000
+// The count limit never drops a record younger than this, so a burst can't
+// trim one before a poll reads it.
+const trimFloor = 60_000
+
+/** Records written between two trims of a queue object; its first record trims too. */
+export const trimEvery = 100
+
+/**
+ * Retention of the jobs table, in the caller's transaction: per state group,
+ * records past the age limit and those past the newest N older than
+ * trimFloor. Each group is a range of the group index, so the cost is
+ * O(log n + N), never a walk of the table. now: Unix ms.
+ */
+export function trim(db: DB, jobs: string, now: number): void {
+  const floor = now - trimFloor
+  for (const [grp, keep, age] of [
+    [0, keepCompleted, keepCompletedAge],
+    [1, keepFailed, keepFailedAge],
+  ] as const) {
+    // The group expression is written as the index's, or SQLite does not use it
+    const where = `(state <> 'completed') = ${grp}`
+    const oldest = db.prepare(`SELECT MIN(finished_at) AS m FROM ${jobs} WHERE ${where}`).get()!.m
+    if (oldest === null || Number(oldest) > floor) continue // ages >= trimFloor: nothing can go
+    db.prepare(`DELETE FROM ${jobs} WHERE ${where} AND finished_at <= ?`).run(now - age)
+    // The keep-th newest; ties on finished_at break by seq
+    const nth = db
+      .prepare(`SELECT finished_at, seq FROM ${jobs} WHERE ${where} ORDER BY finished_at DESC, seq DESC LIMIT 1 OFFSET ${keep - 1}`)
+      .get()
+    if (!nth) continue // keep or fewer
+    const at = Number(nth.finished_at)
+    db.prepare(`DELETE FROM ${jobs} WHERE ${where} AND finished_at <= ? AND (finished_at, seq) < (?, ?)`).run(Math.min(at, floor), at, Number(nth.seq))
+  }
+}
 
 /** Row's Job ID: the job_id column, else the envelope "id" of a JSON object payload; "" when none. */
 export function jobIDOf(onceID: string | null, payload: string): string {

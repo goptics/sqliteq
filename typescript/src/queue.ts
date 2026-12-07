@@ -1,10 +1,11 @@
 import type { StatementSync } from "node:sqlite"
-import { patiently, retryBusy, stamp } from "./driver.ts"
+import { immediate, patiently, retryBusy, stamp } from "./driver.ts"
 import { write, type OpenFile } from "./file.ts"
 import { quoteIdent as q, queueId } from "./names.ts"
-import { jobIDOf } from "./outcome.ts"
+import { JobEndedError, jobIDOf, trim, trimEvery, type JobOutcome, type OutcomeState } from "./outcome.ts"
 import { beat } from "./owner.ts"
 import { highMark, initSchema } from "./schema.ts"
+import { maxDrops, Watchers } from "./watch.ts"
 
 /** One item handed out by a dequeue, awaiting acknowledge or reject. */
 export interface PendingItem {
@@ -20,6 +21,8 @@ export interface Batch {
 
 // Cap of the pending count a batch claim reports.
 const remainingCap = 256
+// One cancel mark lasts this long.
+const cancelTtlMs = 24 * 3600_000
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -36,13 +39,17 @@ function parseAckID(s: string): number {
 // BLOB payload -> string; Go may have stored a Go string as TEXT.
 const text = (v: unknown): string => (typeof v === "string" ? v : decoder.decode(v as Uint8Array))
 
-type SqlKey = "insertPlain" | "insert" | "claim" | "finKnown" | "fin" | "putJob" | "tally" | "count" | "countCapped" | "purge"
+type SqlKey =
+  | "insertPlain" | "insert" | "claim" | "claimSlow" | "idle" | "isMarked" | "finKnown" | "fin" | "putJob" | "tally"
+  | "count" | "countCapped" | "purge" | "pause" | "resume" | "pausedAt" | "cancel" | "unmarkOld" | "outcome"
 
 interface Claimed {
   id: number
   priority: number
   payload: string
 }
+
+type Row = Record<string, unknown>
 
 /**
  * A queue on its table: FIFO here, priority in PriorityQueue. One object
@@ -57,6 +64,10 @@ export class Queue {
   readonly table: string
   #closed = false
   readonly #hooks = new Set<(paused: boolean) => void>()
+  readonly #watchers: Watchers
+  readonly #jobsTable: string
+  #paused = false // the pause row as this object last saw it
+  #records = 0 // outcome records written; every trimEvery-th trims
   readonly #file: OpenFile
   readonly #sql: Record<SqlKey, string>
   readonly #tables: string[] // table, jobs, cancelled: what purge empties
@@ -79,6 +90,13 @@ export class Queue {
     const jobs = q(name + "__sqliteq_jobs")
     const cancelled = q(name + "__sqliteq_cancelled")
     const meta = q(name + "__sqliteq_meta")
+    this.#jobsTable = jobs
+    this.#watchers = new Watchers(
+      file,
+      { paused: () => this.#paused, pollPause: () => this.#pollPause(), retain: () => void this.retain().catch(() => {}) },
+      jobs,
+      cancelled,
+    )
     this.#tables = [t, jobs, cancelled]
     const order = priority ? "priority, id" : "id"
     let cols = "data, status, ack, created_at, updated_at, job_id"
@@ -87,16 +105,22 @@ export class Queue {
     if (priority) [cols, vals, returning] = [cols + ", priority", vals + ", ?5", "id, priority, data, job_id"]
     // The pause row and a live cancel mark gate in the LIMIT, as in Go: a
     // bare "LIMIT ?" re-prepares on every bind in SQLite.
+    const pausedAt = `SELECT 1 FROM ${meta} WHERE key = 'paused_at'`
     const gate = `CASE WHEN EXISTS (SELECT 1 FROM ${meta} WHERE key = 'paused_at') OR EXISTS (SELECT 1 FROM ${cancelled} WHERE expires_at > ?) THEN 0 ELSE ? END`
     // Ends a processing row this owner claimed: deleted, or kept with its end as status
     const finKnown = removeOnComplete
       ? `DELETE FROM ${t} WHERE id = ? AND status = 'processing' AND owner = ?`
       : `UPDATE ${t} SET status = ?, ack = 1, updated_at = ? WHERE id = ? AND status = 'processing' AND owner = ?`
+    const pending = `SELECT id FROM ${t} WHERE status = 'pending'`
     this.#sql = {
       insertPlain: `INSERT INTO ${t} (${cols}) VALUES (${vals})`,
       // A repeat id makes no row (no AUTOINCREMENT step); the conflict clause is a backstop
       insert: `INSERT INTO ${t} (${cols}) SELECT ${vals} WHERE NOT EXISTS (SELECT 1 FROM ${t} WHERE job_id = ?4) ON CONFLICT (job_id) WHERE job_id IS NOT NULL DO NOTHING`,
-      claim: `UPDATE ${t} SET status = 'processing', owner = ?, updated_at = ? WHERE id IN (SELECT id FROM ${t} WHERE status = 'pending' ORDER BY ${order} LIMIT ${gate}) RETURNING ${returning}`,
+      claim: `UPDATE ${t} SET status = 'processing', owner = ?, updated_at = ? WHERE id IN (${pending} ORDER BY ${order} LIMIT ${gate}) RETURNING ${returning}`,
+      // The slow claim of a gated pop: the pause row is a WHERE here, marks are read per row
+      claimSlow: `UPDATE ${t} SET status = 'processing', owner = ?, updated_at = ? WHERE id IN (${pending} AND NOT EXISTS (${pausedAt}) ORDER BY ${order} LIMIT ?) RETURNING ${returning}`,
+      idle: `SELECT EXISTS (${pausedAt}) AS paused, EXISTS (${pending}) AS pending`,
+      isMarked: `SELECT EXISTS (SELECT 1 FROM ${cancelled} WHERE job_id = ? AND expires_at > ?) AS m`,
       finKnown,
       fin: finKnown + " RETURNING job_id, data",
       putJob: `INSERT OR REPLACE INTO ${jobs} (job_id, state, error, result, finished_at) VALUES (?, ?, ?, ?, ?)`,
@@ -104,6 +128,12 @@ export class Queue {
       // status = 'pending' literal, or SQLite skips the partial index
       count: `SELECT COUNT(*) AS n FROM ${t} WHERE status = 'pending'`,
       countCapped: `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${t} WHERE status = 'pending' LIMIT ${remainingCap})`,
+      pause: `INSERT OR IGNORE INTO ${meta} (key, value) VALUES ('paused_at', ?)`,
+      resume: `DELETE FROM ${meta} WHERE key = 'paused_at'`,
+      pausedAt,
+      outcome: `SELECT state FROM ${jobs} WHERE job_id = ?`,
+      unmarkOld: `DELETE FROM ${cancelled} WHERE expires_at <= ?`,
+      cancel: `INSERT OR REPLACE INTO ${cancelled} (job_id, expires_at) VALUES (?, ?)`,
       purge: `UPDATE ${meta} SET value = CASE key WHEN 'base' THEN ${highMark} ELSE 0 END WHERE key <> 'paused_at'`,
     }
   }
@@ -159,38 +189,35 @@ export class Queue {
     }, true)
   }
 
-  /** Moves the next pending item to processing and returns it, or null when none (or closed). */
+  /** Moves the next pending item to processing and returns it, or null when none (paused, or closed). */
   async dequeue(): Promise<{ payload: string; ackId: string } | null> {
-    const [c] = await this.#claim(1)
-    return c ? { payload: c.payload, ackId: String(c.id) } : null
+    // A pop stopped at the drop cap has nothing yet: pop again, it can't report items left
+    for (;;) {
+      const { rows: [c], capped } = await this.#claim(1)
+      if (c) return { payload: c.payload, ackId: String(c.id) }
+      if (!capped) return null
+    }
   }
 
   /**
    * Moves up to max pending items to processing in one statement, in queue
    * order. remaining: the pending count after, capped at 256; 0 when nothing
-   * was claimed.
-   * ponytail: no gated claim yet. When the fast claim is empty, so is the
-   * result. Phase 3 adds the pause refusal and the cancel-mark drops.
+   * was claimed (paused too), 1 when a claim stopped at its cancel-drop cap
+   * and items may wait still.
    */
   async dequeueBatchWithAckIds(max: number): Promise<Batch> {
-    const rows = max >= 1 ? await this.#claim(Math.floor(max)) : []
-    if (rows.length === 0) return { items: [], remaining: 0 }
+    const { rows, capped } = max >= 1 ? await this.#claim(Math.floor(max)) : { rows: [], capped: false }
+    const left = capped ? 1 : 0
+    if (rows.length === 0) return { items: [], remaining: left }
     // The rows are claimed already: a failed count must not hide them. Report
     // items left, and the next pop finds out (as Go does)
     const remaining = await retryBusy(() => (this.#file.closed ? 0 : Number(this.#stmt("countCapped").get()!.n))).catch(() => 1)
-    return { items: rows.map((c) => ({ payload: c.payload, ackId: String(c.id) })), remaining }
+    return { items: rows.map((c) => ({ payload: c.payload, ackId: String(c.id) })), remaining: Math.max(remaining, left) }
   }
 
-  // The fast claim: one statement; claims nothing while the pause row or a live cancel mark exists.
-  async #claim(n: number): Promise<Claimed[]> {
-    if (this.#closed) return []
-    const rows = await retryBusy(() => {
-      if (this.#file.closed) return []
-      // The owner row is live before a row carries the owner. A rerun after
-      // a busy claim finds the beat fresh and skips it
-      beat(this.#file)
-      return this.#stmt("claim").all(this.#file.owner, stamp(new Date()), Date.now(), n) as Record<string, unknown>[]
-    })
+  async #claim(n: number): Promise<{ rows: Claimed[]; capped: boolean }> {
+    if (this.#closed) return { rows: [], capped: false }
+    const { rows, capped } = await retryBusy(() => this.#claimNow(n))
     const out = rows.map((r) => ({
       id: Number(r.id),
       priority: this.priority ? Number(r.priority) : 0,
@@ -199,7 +226,72 @@ export class Queue {
     }))
     for (const c of out) this.#ids.set(c.id, jobIDOf(c.once, c.payload))
     // RETURNING order is unspecified
-    return out.sort((a, b) => a.priority - b.priority || a.id - b.id)
+    return { rows: out.sort((a, b) => a.priority - b.priority || a.id - b.id), capped }
+  }
+
+  // Sync, one try; a busy throw leaves nothing changed (the fast claim is one
+  // statement, the gated one a transaction), so retryBusy may rerun it.
+  // The fast claim claims nothing while the pause row or a live cancel mark
+  // exists. When it is empty, one read tells why: paused is refused, nothing
+  // pending is empty. Else a mark is live (or another process lifted a pause
+  // or mark in between): one transaction claims, drops each marked row it
+  // claims (outcome cancelled) and claims again, at most maxDrops drops;
+  // capped says it stopped there. Every check is in SQL, so a pause or
+  // cancelJob from any process holds.
+  // ponytail: a pause and resume, both between the fast claim and its read,
+  // still make one empty pop look like a failure (as Go).
+  #claimNow(n: number): { rows: Row[]; capped: boolean } {
+    const none = { rows: [], capped: false }
+    const f = this.#file
+    if (f.closed) return none
+    // The owner row is live before a row carries the owner. A rerun after
+    // a busy claim finds the beat fresh and skips it
+    beat(f)
+    const now = new Date()
+    const fast = this.#stmt("claim").all(f.owner, stamp(now), now.getTime(), n) as Row[]
+    if (fast.length > 0) return { rows: fast, capped: false }
+    const idle = this.#stmt("idle").get()!
+    if (idle.paused) return this.#refused(none)
+    if (!idle.pending) return none
+    const got = immediate(f.db, () => this.#claimGated(n, now))
+    return got.refused ? this.#refused(got) : got
+  }
+
+  // A pop the pause row refused: the cache follows at once, in the step of the read
+  #refused<T>(out: T): T {
+    this.#setPaused(true)
+    return out
+  }
+
+  // The gated claim, in the caller's transaction.
+  #claimGated(n: number, now: Date): { rows: Row[]; capped: boolean; refused: boolean } {
+    const claim = this.#stmt("claimSlow")
+    const marked = this.#stmt("isMarked")
+    const at = stamp(now)
+    const rows: Row[] = []
+    let drops = 0
+    while (rows.length < n && drops < maxDrops) {
+      // No more than the drops left: a batch never passes the cap
+      const got = claim.all(this.#file.owner, at, Math.min(n - rows.length, maxDrops - drops)) as Row[]
+      if (got.length === 0) break
+      for (const r of got) {
+        const jid = jobIDOf((r.job_id ?? null) as string | null, text(r.data))
+        // ponytail: a Go workflow item (id "wf:...") is never dropped, as Go's
+        // workflowTag rule; this checks the prefix only, not the envelope tag.
+        // Phase 5 ports workflowTag.
+        if (jid === "" || jid.startsWith("wf:") || Number(marked.get(jid, now.getTime())!.m) !== 1) {
+          rows.push(r)
+          continue
+        }
+        this.#end(Number(r.id), jid, "cancelled", "cancelled", now)
+        this.#stmt("tally").run("other") // neither completed nor failed
+        drops++
+      }
+    }
+    const capped = rows.length < n && drops >= maxDrops
+    // The write lock is held: the row read is the one the claim saw
+    const refused = rows.length === 0 && !capped && this.#stmt("pausedAt").get() !== undefined
+    return { rows, capped, refused }
   }
 
   /**
@@ -216,7 +308,12 @@ export class Queue {
     return this.#finish(ackId, "failed", reason)
   }
 
-  #finish(ackId: string, state: "completed" | "failed", reason: string): Promise<boolean> {
+  /** As reject, ended as cancelled (a kept row gets status cancelled). */
+  acknowledgeCancelled(ackId: string, reason: string): Promise<boolean> {
+    return this.#finish(ackId, "cancelled", reason)
+  }
+
+  #finish(ackId: string, state: OutcomeState, reason: string): Promise<boolean> {
     const id = parseAckID(ackId)
     if (id === 0) return Promise.resolve(false)
     const jid = this.#ids.get(id) // undefined: not known, the row is read
@@ -225,26 +322,37 @@ export class Queue {
     const solo = jid === "" && state === "completed"
     // The entry goes once the op is final: a refusal here means the row is
     // not ours any more (a re-finish, a purge), so it is no unsettled item
-    return write(this.#file, () => this.#end(id, jid, state, reason, now), solo, () => void this.#ids.delete(id))
+    return write(
+      this.#file,
+      () => {
+        if (!this.#end(id, jid, state, reason, now)) return false
+        // completed derives from the rows (initMeta); cancelled counts as failed
+        if (state !== "completed") this.#stmt("tally").run("failed")
+        return true
+      },
+      solo,
+      () => void this.#ids.delete(id),
+    )
   }
 
   // Ends the row and records its outcome, in the caller's transaction (or autocommit for one statement).
-  // ponytail: no retention trim of the outcome records (phase 3); the table grows.
-  #end(id: number, jid: string | undefined, state: string, reason: string, now: Date): boolean {
+  // A rerun after a rollback may advance #records once more: a trim a few records early, as Go.
+  #end(id: number, jid: string | undefined, state: OutcomeState, reason: string, now: Date): boolean {
     const args = this.removeOnComplete ? [id, this.#file.owner] : [state, stamp(now), id, this.#file.owner]
     let jobId: string
     if (jid !== undefined) {
       if (Number(this.#stmt("finKnown").run(...args).changes) === 0) return false
       jobId = jid
     } else {
-      const row = this.#stmt("fin").get(...args) as Record<string, unknown> | undefined
+      const row = this.#stmt("fin").get(...args) as Row | undefined
       if (!row) return false
       jobId = jobIDOf((row.job_id ?? null) as string | null, text(row.data))
     }
+    if (jobId === "") return true
     // result stays NULL until phase 4 (acknowledgeResult)
-    if (jobId !== "") this.#stmt("putJob").run(jobId, state, state === "completed" ? null : reason, null, now.getTime())
-    // completed derives from the rows (initMeta)
-    if (state !== "completed") this.#stmt("tally").run("failed")
+    this.#stmt("putJob").run(jobId, state, state === "completed" ? null : reason, null, now.getTime())
+    // The first record of a queue object trims too: a short-lived process may write fewer than trimEvery
+    if (++this.#records % trimEvery === 1) trim(this.#file.db, this.#jobsTable, now.getTime())
     return true
   }
 
@@ -280,12 +388,15 @@ export class Queue {
   }
 
   /**
-   * fn(false) runs when a sweep put rows back (a dead owner's, or another
+   * fn(paused) runs each time this object sees the pause change: its own
+   * pause or resume, a pop the pause row refused, or the poll (which reads
+   * the row while the cache says paused, so a resume from another process
+   * reaches it within 50 ms). fn(false) also runs, with no change, when a
+   * sweep put rows back in an unpaused queue (a dead owner's, or another
    * process's hand-back), so a bound VarMQ worker reads len() again and
    * pulls. Returns the cancel. fn must not block.
-   * ponytail: borrows VarMQ's PauseNotifier hook, as Go does; no pause yet
-   * (phase 3 adds pause and calls fn on its changes too). Upgrade path: a
-   * wake interface of its own in VarMQ's contract.
+   * ponytail: borrows VarMQ's PauseNotifier hook for that wake, as Go does.
+   * Upgrade path: a wake interface of its own in VarMQ's contract.
    */
   onPauseChange(fn: (paused: boolean) => void): () => void {
     const h = (p: boolean) => fn(p) // one entry per call, as Go's pointer key
@@ -293,11 +404,146 @@ export class Queue {
     return () => void this.#hooks.delete(h)
   }
 
-  /** @internal A sweep put rows back: drop stale handed-out ids, then call the hooks. */
+  /**
+   * Stops every pop of the queue, in every process on the file, until
+   * resume. Adds, acks, rejects and recovery work as before; purge keeps the
+   * pause. Idempotent: the first pause time is kept. Resolves once the row
+   * is stored.
+   */
+  pause(): Promise<void> {
+    return this.#setPauseRow(true)
+  }
+
+  /** Undoes pause. Idempotent. */
+  resume(): Promise<void> {
+    return this.#setPauseRow(false)
+  }
+
+  /** Whether the queue is paused, as this object last saw it. No I/O. */
+  paused(): boolean {
+    return this.#paused
+  }
+
+  async #setPauseRow(p: boolean): Promise<void> {
+    if (this.#closed) throw new Error("sqliteq: queue is closed")
+    const ok = await write(
+      this.#file,
+      () => {
+        if (p) this.#stmt("pause").run(Date.now())
+        else this.#stmt("resume").run()
+        return true
+      },
+      true,
+      (ok) => ok && this.#setPaused(p),
+    )
+    if (!ok) throw new Error("sqliteq: file is closed")
+  }
+
+  // Sets the cache; on a change starts the poll (paused) and calls the hooks.
+  // Every read and write of the row sets it in its own sync step, so a stale
+  // read never overwrites a newer one.
+  #setPaused(p: boolean): void {
+    if (this.#paused === p) return
+    this.#paused = p
+    if (p) this.#watchers.ensure()
+    this.#emit(p)
+  }
+
+  #emit(p: boolean): void {
+    for (const h of [...this.#hooks]) {
+      if (!this.#hooks.has(h)) continue
+      try {
+        h(p)
+      } catch (err) {
+        console.error(`sqliteq: pause hook of ${this.name}: ${(err as Error).message}`)
+      }
+    }
+  }
+
+  // The poll's read of the pause row
+  #pollPause(): void {
+    this.#setPaused(this.#stmt("pausedAt").get() !== undefined)
+  }
+
+  /**
+   * @internal The poll's sweep: retention and expired cancel marks, in the
+   * file's write order. Rejects when busy runs out; the next sweep goes on.
+   */
+  retain(): Promise<void> {
+    return write(
+      this.#file,
+      () => {
+        const now = Date.now()
+        trim(this.#file.db, this.#jobsTable, now)
+        this.#stmt("unmarkOld").run(now)
+        return true
+      },
+      false,
+    ).then(() => {})
+  }
+
+  /** @internal Whether the poll timer runs. */
+  get polling(): boolean {
+    return this.#watchers.polling
+  }
+
+  /**
+   * fn runs once when job id completes, fails or is cancelled through any
+   * queue object on this file, in this process or another. A record still
+   * kept is reported even if it ended before the call (at the next turn). New
+   * records are polled every 50 ms. After fn the watch ends; the returned
+   * cancel stops it early. An empty id, or a closed queue, watches nothing.
+   * close() drops watches without calling fn.
+   */
+  watchOutcome(id: string, fn: (outcome: JobOutcome) => void): () => void {
+    return this.#closed ? () => {} : this.#watchers.watch(id, fn)
+  }
+
+  /**
+   * Marks job id cancelled for 24 h. A waiting job is dropped by the pop that
+   * would hand it out (outcome cancelled); onCancel hooks of every queue
+   * object on the file learn of a running one, which ends only if its worker
+   * stops it. Rejects with JobEndedError when its outcome record shows it
+   * ended. An unknown id is marked too: a later enqueue of it is dropped,
+   * unless one with an id stores it (that clears the mark).
+   */
+  async cancelJob(id: string): Promise<void> {
+    if (id === "") throw new Error("sqliteq: empty job id")
+    if (this.#closed) throw new Error("sqliteq: queue is closed")
+    let ended = false
+    const ok = await write(
+      this.#file,
+      () => {
+        ended = this.#stmt("outcome").get(id) !== undefined // every record is an end
+        if (ended) return false
+        const now = Date.now()
+        this.#stmt("unmarkOld").run(now)
+        // REPLACE deletes an older mark of id, so the new one takes a new seq and reaches onCancel again
+        this.#stmt("cancel").run(id, now + cancelTtlMs)
+        return true
+      },
+      false,
+    )
+    if (ended) throw new JobEndedError()
+    if (!ok) throw new Error("sqliteq: file is closed")
+  }
+
+  /**
+   * fn gets the job id of each cancel request made after the call, through
+   * any queue object on this file, until the returned stop. Marks are polled
+   * every 50 ms. A mark gone by the poll (the job finished or was re-added)
+   * is never reported. A closed queue, or a failed first read, reports
+   * nothing.
+   */
+  onCancel(fn: (jobId: string) => void): () => void {
+    return this.#closed ? () => {} : this.#watchers.onCancel(fn)
+  }
+
+  /** @internal A sweep put rows back: drop stale handed-out ids, then call the hooks (not while paused). */
   wake(): void {
     if (this.#closed) return
     this.#prune()
-    for (const h of [...this.#hooks]) if (this.#hooks.has(h)) h(false)
+    if (!this.#paused) this.#emit(false)
   }
 
   // Drops the ids whose rows are not processing under this owner any more:
@@ -328,6 +574,7 @@ export class Queue {
    */
   close(): void {
     this.#closed = true
+    this.#watchers.close()
   }
 }
 

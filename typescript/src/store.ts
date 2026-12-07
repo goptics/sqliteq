@@ -10,6 +10,8 @@ import { PriorityQueue, Queue } from "./queue.ts"
 export { queueId } from "./names.ts"
 export { PriorityQueue, Queue } from "./queue.ts"
 export type { Batch, PendingItem } from "./queue.ts"
+export { JobEndedError } from "./outcome.ts"
+export type { JobOutcome, OutcomeState } from "./outcome.ts"
 
 /** Settings shared by every queue of one store. */
 export interface StoreOptions {
