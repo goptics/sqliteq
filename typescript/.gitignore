@@ -3,3 +3,5 @@ dist/
 .test-build/
 *.log
 .DS_Store
+.bench-data/
+interop/.bin/

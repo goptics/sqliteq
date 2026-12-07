@@ -1,0 +1,81 @@
+name: TypeScript CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/typescript.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "typescript/**"
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/typescript.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [node, bun]
+
+    env:
+      # interop suite fails, not skips, when the Go helper can't build
+      SQLITEQ_INTEROP: "1"
+
+    steps:
+      # package.json links core at ../../varmq/typescript: repos sit side by side
+      - uses: actions/checkout@v6
+        with:
+          path: sqliteq
+
+      # ponytail: core from branch, not npm. Drop this checkout + build once
+      # @goptics/varmq is published and devDependency is a version range.
+      - uses: actions/checkout@v6
+        with:
+          repository: goptics/varmq
+          ref: feat/typescript-port
+          path: varmq
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.0"
+          cache-dependency-path: |
+            sqliteq/go.sum
+            sqliteq/typescript/interop/go.sum
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@v2
+
+      # core dist must exist before adapter install: bun copies file: deps
+      - name: Build core
+        run: bun install --frozen-lockfile && npm run build
+        working-directory: varmq/typescript
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+        working-directory: sqliteq/typescript
+
+      - name: Typecheck
+        run: npm run typecheck
+        working-directory: sqliteq/typescript
+
+      - name: Run Node.js tests
+        if: matrix.runtime == 'node'
+        run: npm run test:node
+        working-directory: sqliteq/typescript
+
+      - name: Run Bun tests
+        if: matrix.runtime == 'bun'
+        run: npm run test:bun
+        working-directory: sqliteq/typescript

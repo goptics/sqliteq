@@ -27,7 +27,9 @@
     "prepack": "npm run build",
     "test:node": "tsc -p tsconfig.test.json && node --no-warnings=ExperimentalWarning --test \".test-build/tests/**/*.test.js\"",
     "test:bun": "tsc -p tsconfig.test.json && bun test --cwd .test-build",
-    "test": "npm run test:node && npm run test:bun"
+    "test": "npm run test:node && npm run test:bun",
+    "bench": "node --no-warnings=ExperimentalWarning --experimental-transform-types bench/queue.bench.ts",
+    "bench:bun": "bun bench/queue.bench.ts"
   },
   "peerDependencies": {
     "@goptics/varmq": "^0.1.0"
