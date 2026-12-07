@@ -66,6 +66,11 @@ export function trim(db: DB, jobs: string, now: number): void {
   }
 }
 
+const decoder = new TextDecoder()
+
+/** BLOB -> string; Go may have stored a Go string as TEXT. */
+export const text = (v: unknown): string => (typeof v === "string" ? v : decoder.decode(v as Uint8Array))
+
 /** Row's Job ID: the job_id column, else the envelope "id" of a JSON object payload; "" when none. */
 export function jobIDOf(onceID: string | null, payload: string): string {
   if (onceID !== null) return onceID

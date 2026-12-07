@@ -2,7 +2,8 @@ import type { StatementSync } from "node:sqlite"
 import { immediate, patiently, retryBusy, stamp } from "./driver.ts"
 import { write, type OpenFile } from "./file.ts"
 import { quoteIdent as q, queueId } from "./names.ts"
-import { JobEndedError, jobIDOf, trim, trimEvery, type JobOutcome, type OutcomeState } from "./outcome.ts"
+import { listJobs, toStats, type JobRecord, type JobState, type QueueStats } from "./inspect.ts"
+import { JobEndedError, jobIDOf, text, trim, trimEvery, type JobOutcome, type OutcomeState } from "./outcome.ts"
 import { beat } from "./owner.ts"
 import { highMark, initSchema } from "./schema.ts"
 import { maxDrops, Watchers } from "./watch.ts"
@@ -25,7 +26,6 @@ const remainingCap = 256
 const cancelTtlMs = 24 * 3600_000
 
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
 
 // The row id of an ack id, 0 for none. Only the canonical decimal of a
 // positive id is accepted, so any other spelling acks nothing (Go parseAckID).
@@ -36,12 +36,9 @@ function parseAckID(s: string): number {
   return Number.isSafeInteger(n) ? n : 0
 }
 
-// BLOB payload -> string; Go may have stored a Go string as TEXT.
-const text = (v: unknown): string => (typeof v === "string" ? v : decoder.decode(v as Uint8Array))
-
 type SqlKey =
   | "insertPlain" | "insert" | "claim" | "claimSlow" | "idle" | "isMarked" | "finKnown" | "fin" | "putJob" | "tally"
-  | "count" | "countCapped" | "purge" | "pause" | "resume" | "pausedAt" | "cancel" | "unmarkOld" | "outcome"
+  | "stats" | "count" | "countCapped" | "purge" | "pause" | "resume" | "pausedAt" | "cancel" | "unmarkOld" | "outcome"
 
 interface Claimed {
   id: number
@@ -50,6 +47,9 @@ interface Claimed {
 }
 
 type Row = Record<string, unknown>
+
+const listable = new Set<string>(["pending", "processing", "completed", "failed", "cancelled"])
+const closedError = () => new Error("sqliteq: queue is closed")
 
 /**
  * A queue on its table: FIFO here, priority in PriorityQueue. One object
@@ -125,6 +125,18 @@ export class Queue {
       fin: finKnown + " RETURNING job_id, data",
       putJob: `INSERT OR REPLACE INTO ${jobs} (job_id, state, error, result, finished_at) VALUES (?, ?, ?, ?, ?)`,
       tally: `UPDATE ${meta} SET value = value + 1 WHERE key = ?`,
+      // One statement, one snapshot. Counts scan the table (as Go).
+      // ponytail: the counts scan the table; index status if kept rows grow large.
+      stats: `SELECT
+		COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+		COUNT(*) FILTER (WHERE status = 'processing') AS processing,
+		COUNT(*) FILTER (WHERE status = 'completed') AS completed,
+		COUNT(*) FILTER (WHERE status IN ('failed', 'cancelled')) AS failed,
+		${highMark} - COALESCE((SELECT value FROM ${meta} WHERE key = 'base'), 0) AS submitted,
+		COALESCE((SELECT value FROM ${meta} WHERE key = 'failed'), 0) AS failed_total,
+		COALESCE((SELECT value FROM ${meta} WHERE key = 'other'), 0) AS other,
+		(SELECT value FROM ${meta} WHERE key = 'paused_at') AS paused_at
+		FROM ${t}`,
       // status = 'pending' literal, or SQLite skips the partial index
       count: `SELECT COUNT(*) AS n FROM ${t} WHERE status = 'pending'`,
       countCapped: `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${t} WHERE status = 'pending' LIMIT ${remainingCap})`,
@@ -303,6 +315,22 @@ export class Queue {
     return this.#finish(ackId, "completed", "")
   }
 
+  /**
+   * As acknowledge, and keeps resultJson (valid JSON text) in the job's
+   * outcome record: watchOutcome and jobs() report it. Invalid JSON resolves
+   * false and changes nothing. A job with no id has no record: its result is
+   * dropped, as Go.
+   */
+  acknowledgeResult(ackId: string, resultJson: string): Promise<boolean> {
+    if (typeof resultJson !== "string") return Promise.resolve(false)
+    try {
+      JSON.parse(resultJson)
+    } catch {
+      return Promise.resolve(false)
+    }
+    return this.#finish(ackId, "completed", "", encoder.encode(resultJson))
+  }
+
   /** As acknowledge, ended as failed for good (never requeued), with reason as the job's error. */
   reject(ackId: string, reason: string): Promise<boolean> {
     return this.#finish(ackId, "failed", reason)
@@ -313,7 +341,7 @@ export class Queue {
     return this.#finish(ackId, "cancelled", reason)
   }
 
-  #finish(ackId: string, state: OutcomeState, reason: string): Promise<boolean> {
+  #finish(ackId: string, state: OutcomeState, reason: string, result: Uint8Array | null = null): Promise<boolean> {
     const id = parseAckID(ackId)
     if (id === 0) return Promise.resolve(false)
     const jid = this.#ids.get(id) // undefined: not known, the row is read
@@ -325,7 +353,7 @@ export class Queue {
     return write(
       this.#file,
       () => {
-        if (!this.#end(id, jid, state, reason, now)) return false
+        if (!this.#end(id, jid, state, reason, now, result)) return false
         // completed derives from the rows (initMeta); cancelled counts as failed
         if (state !== "completed") this.#stmt("tally").run("failed")
         return true
@@ -337,7 +365,7 @@ export class Queue {
 
   // Ends the row and records its outcome, in the caller's transaction (or autocommit for one statement).
   // A rerun after a rollback may advance #records once more: a trim a few records early, as Go.
-  #end(id: number, jid: string | undefined, state: OutcomeState, reason: string, now: Date): boolean {
+  #end(id: number, jid: string | undefined, state: OutcomeState, reason: string, now: Date, result: Uint8Array | null = null): boolean {
     const args = this.removeOnComplete ? [id, this.#file.owner] : [state, stamp(now), id, this.#file.owner]
     let jobId: string
     if (jid !== undefined) {
@@ -349,11 +377,48 @@ export class Queue {
       jobId = jobIDOf((row.job_id ?? null) as string | null, text(row.data))
     }
     if (jobId === "") return true
-    // result stays NULL until phase 4 (acknowledgeResult)
-    this.#stmt("putJob").run(jobId, state, state === "completed" ? null : reason, null, now.getTime())
+    this.#stmt("putJob").run(jobId, state, state === "completed" ? null : reason, result, now.getTime())
     // The first record of a queue object trims too: a short-lived process may write fewer than trimEvery
     if (++this.#records % trimEvery === 1) trim(this.#file.db, this.#jobsTable, now.getTime())
     return true
+  }
+
+  /**
+   * Counts and totals, as Go's QueueStats. counts: rows per status, cancelled
+   * under failed; kept rows only, so with removeOnComplete (default) completed
+   * and failed counts stay 0. totals: adds stored, and jobs finished
+   * (cancelled as failed) since the last purge; a job popped by dequeue, or a
+   * waiting one dropped for a cancel, is in neither. paused is the file's row,
+   * not this object's cache. Rejects when the queue is closed.
+   */
+  async queueStats(signal?: AbortSignal): Promise<QueueStats> {
+    signal?.throwIfAborted()
+    this.#open()
+    const row = await retryBusy(() => (this.#file.closed ? null : this.#stmt("stats").get(this.name)))
+    if (!row) throw closedError()
+    return toStats(row)
+  }
+
+  /**
+   * One page of jobs in state. pending: hand-out order; processing: row id
+   * order; completed, failed (cancelled too, state "cancelled") and
+   * cancelled: newest finish first. offset below 0 or limit below 1 gives an
+   * empty page. Ended pages are the kept rows (removeOnComplete false); a job
+   * with an outcome record also gets its errors and result. Rejects on a
+   * closed queue and on "waiting" (no such state here).
+   */
+  async jobs(state: JobState, offset: number, limit: number, signal?: AbortSignal): Promise<JobRecord[]> {
+    signal?.throwIfAborted()
+    if (!listable.has(state)) throw new Error(`sqliteq: unknown job state "${state}"`)
+    this.#open()
+    if (!(offset >= 0) || !(limit >= 1)) return []
+    const page = await retryBusy(() => (this.#file.closed ? null : listJobs(this.#file.db, this.table, this.#jobsTable, this.priority, state, offset, limit)))
+    if (!page) throw closedError()
+    return page
+  }
+
+  #open(): void {
+    if (this.#closed || this.#file.closed) throw closedError()
   }
 
   /**
