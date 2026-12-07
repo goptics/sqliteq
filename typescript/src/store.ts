@@ -1,9 +1,14 @@
-import { createHash } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { mkdirSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve as absPath } from "node:path"
-import { openDb, type DB } from "./driver.ts"
+import { openDb } from "./driver.ts"
+import { drain, type OpenFile } from "./file.ts"
 import { checkName, foldName } from "./names.ts"
-import { initSchema } from "./schema.ts"
+import { PriorityQueue, Queue } from "./queue.ts"
+
+export { queueId } from "./names.ts"
+export { PriorityQueue, Queue } from "./queue.ts"
+export type { Batch, PendingItem } from "./queue.ts"
 
 /** Settings shared by every queue of one store. */
 export interface StoreOptions {
@@ -23,67 +28,8 @@ export interface QueueOptions {
 const workflowsFile = "__sqliteq_workflows.db"
 const minHeartbeatMs = 5000
 
-/** One open database file, shared by every Queues in the process that reaches it. */
-interface OpenFile {
-  key: string // resolved path
-  scope: string
-  db: DB
-  pages: number
-  heartbeatMs: number
-  refs: number
-  handles: Map<string, Queue> // folded queue name -> handle
-}
-
 // Keyed by resolved path: every spelling of one file meets one entry.
 const registry = new Map<string, OpenFile>()
-
-/**
- * sqliteq:<h>:fifo|prio:<name>, <h> the first 8 hex digits of the SHA-256 of
- * the file's resolved path: the same in every process (and in Go) on the file.
- */
-export function queueId(path: string, name: string, priority: boolean): string {
-  const h = createHash("sha256").update(path).digest("hex").slice(0, 8)
-  return `sqliteq:${h}:${priority ? "prio" : "fifo"}:${foldName(name)}`
-}
-
-/** A queue's handle on its table. Phase 0: identity and schema only. */
-export class Queue {
-  readonly name: string
-  readonly priority: boolean
-  readonly removeOnComplete: boolean
-  #closed = false
-  readonly #file: OpenFile
-
-  /** @internal */
-  constructor(file: OpenFile, name: string, priority: boolean, removeOnComplete: boolean) {
-    this.#file = file
-    this.name = name
-    this.priority = priority
-    this.removeOnComplete = removeOnComplete
-    initSchema(file.db, name, priority)
-  }
-
-  queueId(): string {
-    return queueId(this.#file.key, this.name, this.priority)
-  }
-
-  /** "sqliteq:" + the store root. Queues of one root share a workflow store. */
-  scopeId(): string {
-    return this.#file.scope
-  }
-
-  get closed(): boolean {
-    return this.#closed
-  }
-
-  /** Closes the handle for every holder. The file stays open for its Queues. */
-  close(): void {
-    this.#closed = true
-  }
-}
-
-/** A priority queue: lower numbers first, equal priorities in insert order. */
-export class PriorityQueue extends Queue {}
 
 /** A queue manager on one folder (or one file with singleFile). */
 export class Queues {
@@ -107,7 +53,7 @@ export class Queues {
   }
 
   newPriorityQueue(name: string, options?: QueueOptions): PriorityQueue {
-    return this.#open(name, true, options)
+    return this.#open(name, true, options) as PriorityQueue // openHandle builds one for a priority name
   }
 
   /** Releases every file this Queues opened; a file closes with its last holder. */
@@ -200,7 +146,21 @@ function acquire(path: string, root: string, pages: number, heartbeatMs: number)
     f.refs++
     return f
   }
-  const file: OpenFile = { key: path, scope, db: openDb(path, pages), pages, heartbeatMs, refs: 1, handles: new Map() }
+  const file: OpenFile = {
+    key: path,
+    scope,
+    db: openDb(path, pages),
+    pages,
+    heartbeatMs,
+    refs: 1,
+    handles: new Map(),
+    // ponytail: no heartbeat row or sweep for this owner yet (phase 2)
+    owner: randomBytes(8).toString("hex"),
+    closed: false,
+    ops: [],
+    flushing: false,
+    rounds: 0,
+  }
   registry.set(path, file)
   return file
 }
@@ -210,6 +170,8 @@ function release(f: OpenFile): void {
   if (--f.refs > 0) return
   if (registry.get(f.key) === f) registry.delete(f.key)
   for (const h of f.handles.values()) h.close()
+  drain(f) // writes queued this turn still land
+  f.closed = true
   f.db.close()
 }
 
