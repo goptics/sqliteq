@@ -20,7 +20,7 @@ Not published yet: version is `0.0.0` and `@goptics/varmq` (TypeScript) is not o
 
 ```bash
 git clone https://github.com/goptics/sqliteq
-git clone https://github.com/goptics/varmq    # side by side with sqliteq
+git clone -b feat/typescript-port https://github.com/goptics/varmq    # side by side; branch until merged to main
 cd varmq/typescript && npm install --no-package-lock && npm run build
 cd ../../sqliteq/typescript && npm install --no-package-lock
 ```
@@ -208,7 +208,7 @@ Differences from Go:
 
 ## Benchmark
 
-`npm run bench` (Node), `npm run bench:bun` (Bun). Data goes on real disk; set `BENCH_DIR` to move it. Machine: i7-13700, Linux, NVMe, under other load. Indicative only.
+`npm run bench` (Node), `npm run bench:bun` (Bun). Data goes on real disk; set `BENCH_DIR` to move it. Machine: i7-13700, Linux, NVMe, under other load: single runs, about ±25% between runs. Go and TypeScript are in the same range; the table implies no order.
 
 | ops/s | Node 22.23.2 (SQLite 3.51.3) | Bun 1.4.5 (SQLite 3.54.1) | Go 1.27 (mattn/go-sqlite3) |
 |---|---|---|---|

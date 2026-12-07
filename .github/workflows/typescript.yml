@@ -38,6 +38,7 @@ jobs:
 
       # ponytail: core from branch, not npm. Drop this checkout + build once
       # @goptics/varmq is published and devDependency is a version range.
+      # ref: branch goes away when varmq merges it; change to main then.
       - uses: actions/checkout@v6
         with:
           repository: goptics/varmq
@@ -65,6 +66,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
         working-directory: sqliteq/typescript
+
+      # cold cgo build is slow: do it here, not inside a test hook
+      - name: Build Go interop helper
+        run: go build -o .bin/interop .
+        working-directory: sqliteq/typescript/interop
 
       - name: Typecheck
         run: npm run typecheck

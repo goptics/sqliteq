@@ -221,13 +221,19 @@ const camel = (v: any): any =>
   Array.isArray(v) ? v.map(camel) : v && typeof v === "object" && !("by" in v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k.replace(/_(\w)/g, (_, c) => c.toUpperCase()), k === "payload" ? x : camel(x)])) : v
 
 const skipped = !haveGo && !strict
+
+// Built at load, not in a hook: a cold cgo build of go-sqlite3 takes tens of
+// seconds and Bun gives a hook 5 s.
+let buildErr = ""
+if (!skipped) {
+  rmSync(bin, { force: true }) // no stale binary behind a failed build
+  const r = spawnSync("go", ["build", "-o", bin, "."], { cwd: interopDir, encoding: "utf8" })
+  if (r.error) buildErr = `go interop: cannot run go: ${r.error.message}`
+  else if (r.status !== 0) buildErr = `go interop: build failed\n${r.stdout}${r.stderr}`
+}
 ;(skipped ? describe.skip : describe)("go interop", () => {
   before(() => {
-    // strict: a missing go or a failed build throws here and fails the suite
-    rmSync(bin, { force: true }) // no stale binary behind a failed build
-    const r = spawnSync("go", ["build", "-o", bin, "."], { cwd: interopDir, encoding: "utf8" })
-    if (r.error) throw new Error(`go interop: cannot run go: ${r.error.message}`)
-    if (r.status !== 0) throw new Error(`go interop: build failed\n${r.stdout}${r.stderr}`)
+    if (buildErr) throw new Error(buildErr) // strict: a missing go or a failed build fails the suite
   })
   after(() => {
     for (const p of procs) p.p.kill("SIGKILL")
