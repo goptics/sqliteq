@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- TypeScript package `@goptics/sqliteq` in `typescript/`: Node >= 22.13 and Bun >= 1.4.4 on `node:sqlite`, `@goptics/varmq` as peer dependency. Queues, priority queues, acknowledge and reject, enqueue once, batch claim, outcome, cancel, pause, inspection and the workflow store, with the Go v0.4.0 on-disk format: a Go and a TypeScript process can share one file, both layouts. Not published yet. See [typescript/README.md](typescript/README.md). (#TBD)
+- TypeScript package `@goptics/sqliteq` in `typescript/`: Node >= 22.13 and Bun >= 1.4.4 on `node:sqlite`, `@goptics/varmq` as peer dependency. Queues, priority queues, acknowledge and reject, enqueue once, batch claim, outcome, cancel, pause, inspection and the workflow store, with the Go v0.4.0 on-disk format: a Go and a TypeScript process can share one file, both layouts. Not published yet. See [typescript/README.md](typescript/README.md). (#32)
 
 ## [0.4.0] - 2026-12-02
 
