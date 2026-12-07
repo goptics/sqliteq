@@ -5,6 +5,12 @@ All notable changes to the sqliteq project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- TypeScript package `@goptics/sqliteq` in `typescript/`: Node >= 22.13 and Bun >= 1.4.4 on `node:sqlite`, `@goptics/varmq` as peer dependency. Queues, priority queues, acknowledge and reject, enqueue once, batch claim, outcome, cancel, pause, inspection and the workflow store, with the Go v0.4.0 on-disk format: a Go and a TypeScript process can share one file, both layouts. Not published yet. See [typescript/README.md](typescript/README.md). (#TBD)
+
 ## [0.4.0] - 2026-12-02
 
 Upgrade steps: [UPGRADING.md](UPGRADING.md#from-v03).

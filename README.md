@@ -175,6 +175,10 @@ Full program: [example/workflow_example.go](example/workflow_example.go).
 - [Upgrading](UPGRADING.md) from v0.2 and v0.3
 - [Changelog](CHANGELOG.md)
 
+## TypeScript
+
+A TypeScript port lives in [typescript/](typescript/README.md) (`@goptics/sqliteq`, Node and Bun). It shares database files with this library: a Go and a TypeScript process can use one file at the same time. Not published yet.
+
 ## Contributing
 
 Issues and pull requests are welcome. Run `go test -race ./...` before you send one; it needs cgo.
