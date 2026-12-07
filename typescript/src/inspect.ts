@@ -1,56 +1,10 @@
 import type { DB } from "./driver.ts"
+import type { JobRecord, JobState, QueueStats } from "@goptics/varmq"
 import { jobIDOf, text } from "./outcome.ts"
 
-// Queue inspection as Go sqliteq (inspect.go), shaped as VarMQ's TS
-// QueueInspector. The types are local copies: this package has no import of
-// @goptics/varmq yet.
+// Queue inspection as Go sqliteq (inspect.go), shaped as VarMQ's QueueInspector.
 
-export type JobState = "pending" | "processing" | "completed" | "failed" | "waiting" | "cancelled"
-
-/** Jobs per state right now: kept rows only. cancelled counts under failed. */
-export interface JobCounts {
-  pending: number
-  processing: number
-  completed: number
-  failed: number
-}
-
-/** Jobs since the queue's last purge (or first open). */
-export interface JobTotals {
-  submitted: number
-  completed: number
-  failed: number
-}
-
-/** pausedAt: Unix ms of the pause row, omitted when not paused. */
-export interface QueueStats {
-  counts: JobCounts
-  totals: JobTotals
-  paused: boolean
-  pausedAt?: number
-}
-
-export interface JobError {
-  attempt: number
-  /** Unix ms. */
-  at: number
-  error: string
-}
-
-/** One job. Times are Unix ms, omitted when unknown. payload and result are parsed JSON. */
-export interface JobRecord {
-  id: string
-  state: JobState
-  payload: unknown
-  enqueuedAt?: number
-  startedAt?: number
-  finishedAt?: number
-  attempts: number
-  errors?: JobError[]
-  result?: unknown
-  /** Byte length of the stored result JSON. */
-  resultSize?: number
-}
+export type { JobState, JobCounts, JobTotals, QueueStats, JobError, JobRecord } from "@goptics/varmq"
 
 type Row = Record<string, unknown>
 

@@ -1,4 +1,18 @@
 import type { StatementSync } from "node:sqlite"
+import type {
+  CancelAcknowledgeable,
+  CancelNotifier,
+  IBatchAcknowledgeable,
+  IPersistentPriorityQueue,
+  IPersistentQueue,
+  JobCanceller,
+  OutcomeWatcher,
+  PauseNotifier,
+  QueueIdentity,
+  QueueInspector,
+  QueuePauser,
+  ResultAcknowledgeable,
+} from "@goptics/varmq"
 import { immediate, patiently, retryBusy, stamp } from "./driver.ts"
 import { write, type OpenFile } from "./file.ts"
 import { quoteIdent as q, queueId } from "./names.ts"
@@ -6,7 +20,9 @@ import { listJobs, toStats, type JobRecord, type JobState, type QueueStats } fro
 import { JobEndedError, jobIDOf, text, trim, trimEvery, type JobOutcome, type OutcomeState } from "./outcome.ts"
 import { beat } from "./owner.ts"
 import { highMark, initSchema } from "./schema.ts"
+import { tagJobId, workflowTag, type WfTag } from "./tag.ts"
 import { maxDrops, Watchers } from "./watch.ts"
+import { purgeQueue } from "./workflow.ts"
 
 /** One item handed out by a dequeue, awaiting acknowledge or reject. */
 export interface PendingItem {
@@ -39,6 +55,7 @@ function parseAckID(s: string): number {
 type SqlKey =
   | "insertPlain" | "insert" | "claim" | "claimSlow" | "idle" | "isMarked" | "finKnown" | "fin" | "putJob" | "tally"
   | "stats" | "count" | "countCapped" | "purge" | "pause" | "resume" | "pausedAt" | "cancel" | "unmarkOld" | "outcome"
+  | "heldData" | "wfTags" | "live"
 
 interface Claimed {
   id: number
@@ -56,7 +73,20 @@ const closedError = () => new Error("sqliteq: queue is closed")
  * carries every operation, as Go's *Queue does. Every method is async but
  * close().
  */
-export class Queue {
+export class Queue
+  implements
+    IPersistentQueue,
+    IBatchAcknowledgeable,
+    ResultAcknowledgeable,
+    CancelAcknowledgeable,
+    OutcomeWatcher,
+    JobCanceller,
+    CancelNotifier,
+    QueuePauser,
+    PauseNotifier,
+    QueueInspector,
+    QueueIdentity
+{
   readonly name: string
   readonly priority: boolean
   readonly removeOnComplete: boolean
@@ -69,6 +99,7 @@ export class Queue {
   #paused = false // the pause row as this object last saw it
   #records = 0 // outcome records written; every trimEvery-th trims
   readonly #file: OpenFile
+  readonly #id: string
   readonly #sql: Record<SqlKey, string>
   readonly #tables: string[] // table, jobs, cancelled: what purge empties
   readonly #stmts = new Map<SqlKey, StatementSync>()
@@ -83,6 +114,7 @@ export class Queue {
     this.name = name
     this.priority = priority
     this.removeOnComplete = removeOnComplete
+    this.#id = queueId(file.key, name, priority)
     patiently(file.db, () => initSchema(file.db, name, priority))
 
     const t = q(name)
@@ -147,6 +179,11 @@ export class Queue {
       unmarkOld: `DELETE FROM ${cancelled} WHERE expires_at <= ?`,
       cancel: `INSERT OR REPLACE INTO ${cancelled} (job_id, expires_at) VALUES (?, ?)`,
       purge: `UPDATE ${meta} SET value = CASE key WHEN 'base' THEN ${highMark} ELSE 0 END WHERE key <> 'paused_at'`,
+      heldData: `SELECT data FROM ${t} WHERE job_id = ?`,
+      // Queued and running items that may carry a workflow tag, in queue order (Go workflowTags)
+      wfTags: `SELECT data FROM ${t} WHERE status IN ('pending', 'processing')
+		AND (instr(CAST(data AS TEXT), '"wf"') > 0 OR instr(CAST(data AS TEXT), char(92)) > 0) ORDER BY ${order}`,
+      live: `SELECT COUNT(*) AS n FROM ${t} WHERE job_id = ? AND status IN ('pending', 'processing')`,
     }
   }
 
@@ -158,7 +195,7 @@ export class Queue {
   }
 
   queueId(): string {
-    return queueId(this.#file.key, this.name, this.priority)
+    return this.#id
   }
 
   /** "sqliteq:" + the store root. Queues of one root share a workflow store. */
@@ -188,9 +225,11 @@ export class Queue {
   protected store(payload: string, priority: number, id: string): Promise<boolean> {
     if (this.#closed) return Promise.resolve(false)
     if (!Number.isSafeInteger(priority)) return Promise.reject(new RangeError(`sqliteq: priority must be an integer, got ${priority}`))
-    // ponytail: wf: ids belong to workflow items; phase 5 ports workflowTag and
-    // lets a matching item in. Until then every one is refused.
-    if (id.startsWith("wf:")) return Promise.resolve(false)
+    // A wf: id belongs to workflow items: a plain job may not hold one (Go enqueue)
+    if (id.startsWith("wf:")) {
+      const tag = workflowTag(payload)
+      if (!tag || tagJobId(tag) !== id) return Promise.resolve(false)
+    }
     const data = encoder.encode(payload)
     const now = stamp(new Date())
     const jobId = id === "" ? null : id
@@ -287,11 +326,9 @@ export class Queue {
       const got = claim.all(this.#file.owner, at, Math.min(n - rows.length, maxDrops - drops)) as Row[]
       if (got.length === 0) break
       for (const r of got) {
-        const jid = jobIDOf((r.job_id ?? null) as string | null, text(r.data))
-        // ponytail: a Go workflow item (id "wf:...") is never dropped, as Go's
-        // workflowTag rule; this checks the prefix only, not the envelope tag.
-        // Phase 5 ports workflowTag.
-        if (jid === "" || jid.startsWith("wf:") || Number(marked.get(jid, now.getTime())!.m) !== 1) {
+        const data = text(r.data)
+        const jid = jobIDOf((r.job_id ?? null) as string | null, data)
+        if (jid === "" || Number(marked.get(jid, now.getTime())!.m) !== 1 || isWorkflowItem(jid, data)) {
           rows.push(r)
           continue
         }
@@ -435,16 +472,98 @@ export class Queue {
 
   /**
    * Deletes every row, outcome record and cancel mark of the queue, and
-   * restarts its totals; a pause stays. One transaction, in order with the
-   * file's other writes.
-   * ponytail: no workflow handling (phase 5).
+   * restarts its totals; a pause stays. A purged workflow task or undo ends
+   * cancelled ("queue purged"), so its workflow goes on (Go Purge). The
+   * workflow store is the registered one, or one opened for the purge when
+   * the scope has workflow tables. Rejects, deleting nothing, when they exist
+   * but no store opens.
    */
-  async purge(): Promise<void> {
+  purge(): Promise<void> {
+    return purgeQueue(this)
+  }
+
+  /**
+   * @internal The purge's delete, in the caller's transaction: returns the
+   * workflow tags of the queued and running items it deletes. Then call
+   * purged() once the transaction committed.
+   */
+  purgeIn(): WfTag[] {
+    const tags = this.workflowTags()
+    for (const t of this.#tables) this.#file.db.exec(`DELETE FROM ${t}`)
+    this.#stmt("purge").run(this.name)
+    return tags
+  }
+
+  /** @internal Claimed rows are gone. */
+  purged(): void {
+    this.#ids.clear()
+  }
+
+  /** @internal Tags of the queued and running workflow items, in queue order. Sync read. */
+  workflowTags(): WfTag[] {
+    const tags: WfTag[] = []
+    for (const r of this.#stmt("wfTags").all()) {
+      const tag = workflowTag(text(r.data))
+      if (tag) tags.push(tag)
+    }
+    return tags
+  }
+
+  /** @internal Whether a pending or processing row holds job id. Sync read. */
+  holds(jobId: string): boolean {
+    return Number(this.#stmt("live").get(jobId)!.n) > 0
+  }
+
+  /**
+   * @internal A workflow item under its job id, in the caller's transaction
+   * (Go enqueueTx). True when stored, or when the row holding the id is the
+   * same workflow item (same wf, task and undo); false when another job holds
+   * it. Throws on an I/O error.
+   */
+  pushIn(item: string, priority: number, id: string): boolean {
+    const now = stamp(new Date())
+    const data = encoder.encode(item)
+    const args = this.priority ? [data, now, now, id, priority] : [data, now, now, id]
+    if (Number(this.#stmt("insert").run(...args).changes) > 0) return true
+    const held = this.#stmt("heldData").get(id)
+    const have = held ? workflowTag(text(held.data)) : null
+    const want = workflowTag(item)
+    return have !== null && want !== null && have.wf === want.wf && have.task === want.task && have.undo === want.undo
+  }
+
+  /**
+   * @internal pushIn in a write of its own. null: the queue or file is closed,
+   * nothing stored.
+   */
+  async pushWorkflow(item: string, priority: number, id: string): Promise<boolean | null> {
+    if (this.#closed) return null
+    let ok: boolean | null = null
     await write(this.#file, () => {
-      for (const t of this.#tables) this.#file.db.exec(`DELETE FROM ${t}`)
-      this.#stmt("purge").run(this.name)
+      ok = this.pushIn(item, priority, id)
       return true
-    }, false, () => this.#ids.clear())
+    }, false)
+    return ok
+  }
+
+  /**
+   * @internal Ends the processing row of ackId (as acknowledge, reject or
+   * acknowledgeCancelled; result kept in its record), in the caller's
+   * transaction. null: ackId is no row id. Else whether the row was ours.
+   */
+  finishIn(ackId: string, state: OutcomeState, reason: string, result?: string): boolean | null {
+    const id = parseAckID(ackId)
+    if (id === 0) return null
+    const jid = this.#ids.get(id)
+    // Taken even if the transaction rolls back: a rerun then reads the row
+    this.#ids.delete(id)
+    if (!this.#end(id, jid, state, reason, new Date(), result === undefined ? null : encoder.encode(result))) return false
+    if (state !== "completed") this.#stmt("tally").run("failed")
+    return true
+  }
+
+  /** @internal finishIn in a write of its own; false when no such row (or a closed file). */
+  settle(ackId: string, state: OutcomeState, reason: string, result?: string): Promise<boolean> {
+    return this.#finish(ackId, state, reason, result === undefined ? null : encoder.encode(result))
   }
 
   /** @internal The open file. */
@@ -635,16 +754,25 @@ export class Queue {
   /**
    * Closes the handle for every holder: later enqueue resolves false, dequeue
    * null. acknowledge and reject still work, so running jobs can end. The
-   * file stays open for its Queues.
+   * file stays open for its Queues. Sync: closed on return; the promise is
+   * IPersistentQueue's shape.
    */
-  close(): void {
+  close(): Promise<void> {
     this.#closed = true
     this.#watchers.close()
+    return Promise.resolve()
   }
 }
 
+// A valid workflow item under its tag's job id: a cancel mark never drops it,
+// the workflow decides its end (Go markedDrop).
+function isWorkflowItem(jid: string, data: string): boolean {
+  const tag = workflowTag(data)
+  return tag !== null && tagJobId(tag) === jid
+}
+
 /** A priority queue: lower numbers first, equal priorities in insert order. */
-export class PriorityQueue extends Queue {
+export class PriorityQueue extends Queue implements IPersistentPriorityQueue {
   /** Stores a payload at a priority (integer; enqueue stores at 0). */
   enqueueWithPriority(payload: string, priority: number, id: string): Promise<boolean> {
     return this.store(payload, priority, id)

@@ -29,7 +29,11 @@
     "test:bun": "tsc -p tsconfig.test.json && bun test --cwd .test-build",
     "test": "npm run test:node && npm run test:bun"
   },
+  "peerDependencies": {
+    "@goptics/varmq": "^0.1.0"
+  },
   "devDependencies": {
+    "@goptics/varmq": "file:../../varmq/typescript",
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0"
   },

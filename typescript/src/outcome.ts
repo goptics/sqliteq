@@ -2,30 +2,9 @@ import type { DB } from "./driver.ts"
 
 // Job id of a stored row, and outcome records, as Go sqliteq (outcome.go).
 
-/** How a job ended. */
-export type OutcomeState = "completed" | "failed" | "cancelled"
-
-/** How a job ended: one outcome record. result: the JSON text a result worker left. */
-export interface JobOutcome {
-  id: string
-  state: OutcomeState
-  error?: string
-  result?: string
-}
-
-/**
- * What cancelJob rejects with for a job whose outcome record shows it ended.
- * VarMQ's own class of this name is what its handle catches by instanceof.
- * ponytail: this package has no import of @goptics/varmq yet, so the class
- * is local and an `instanceof` against VarMQ's fails. Upgrade path: import
- * the peer's class once the package depends on it.
- */
-export class JobEndedError extends Error {
-  constructor() {
-    super("varmq: job already ended")
-    this.name = "JobEndedError"
-  }
-}
+// JobEndedError is VarMQ's class: its handle converts it with instanceof.
+export { JobEndedError } from "@goptics/varmq"
+export type { JobOutcome, OutcomeState } from "@goptics/varmq"
 
 // Retention (spec 5 defaults); cancelled records count as failed.
 const keepCompleted = 1000

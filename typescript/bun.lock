@@ -5,12 +5,18 @@
     "": {
       "name": "@goptics/sqliteq",
       "devDependencies": {
+        "@goptics/varmq": "file:../../varmq/typescript",
         "@types/node": "^22.0.0",
         "typescript": "^5.9.0",
+      },
+      "peerDependencies": {
+        "@goptics/varmq": "^0.1.0",
       },
     },
   },
   "packages": {
+    "@goptics/varmq": ["@goptics/varmq@file:../../varmq/typescript", { "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.9.0" } }],
+
     "@types/node": ["@types/node@22.20.7", "", { "dependencies": { "undici-types": "~6.21.0" } }, "sha512-F/Mcc4pD3YwXQCG50hb8BjB5RmrOere6hge7n2XHf0V8tpkZOVEjwYv9Ql7n0MpMn8Bv7+q12P9w6UHsBm0Sfw=="],
 
     "typescript": ["typescript@5.9.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="],

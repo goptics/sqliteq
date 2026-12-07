@@ -12,6 +12,8 @@ export { PriorityQueue, Queue } from "./queue.ts"
 export type { Batch, PendingItem } from "./queue.ts"
 export { JobEndedError } from "./outcome.ts"
 export type { JobOutcome, OutcomeState } from "./outcome.ts"
+export { newWorkflowStore, WorkflowStore } from "./workflow.ts"
+export type { WorkflowStoreOptions } from "./workflow.ts"
 
 /** Settings shared by every queue of one store. */
 export interface StoreOptions {
@@ -28,7 +30,8 @@ export interface QueueOptions {
   removeOnComplete?: boolean
 }
 
-const workflowsFile = "__sqliteq_workflows.db"
+/** @internal The folder layout's workflow database. */
+export const workflowsFile = "__sqliteq_workflows.db"
 const minHeartbeatMs = 5000
 
 // Keyed by resolved path: every spelling of one file meets one entry.
@@ -49,6 +52,31 @@ export class Queues {
     this.#single = single
     this.#pages = pages
     this.#heartbeatMs = heartbeatMs
+  }
+
+  /** @internal The folder, or the file with singleFile. */
+  get root(): string {
+    return this.#root
+  }
+
+  /** @internal */
+  get single(): boolean {
+    return this.#single
+  }
+
+  /** @internal */
+  get pages(): number {
+    return this.#pages
+  }
+
+  /** @internal */
+  get heartbeatMs(): number {
+    return this.#heartbeatMs
+  }
+
+  /** @internal */
+  get closed(): boolean {
+    return this.#closed
   }
 
   newQueue(name: string, options?: QueueOptions): Queue {
@@ -124,9 +152,11 @@ function layout(path: string, single: boolean): string {
   return realpathSync(abs)
 }
 
-// Absolute path with symlinks resolved (the file's own too, once it exists).
-// The folder must exist.
-function resolvePath(path: string): string {
+/**
+ * @internal Absolute path with symlinks resolved (the file's own too, once it
+ * exists). The folder must exist.
+ */
+export function resolvePath(path: string): string {
   const abs = absPath(path)
   try {
     return realpathSync(abs)
@@ -135,7 +165,8 @@ function resolvePath(path: string): string {
   }
 }
 
-function acquire(path: string, root: string, pages: number, heartbeatMs: number): OpenFile {
+/** @internal The registry entry for the resolved path, opened on first use; takes one reference. */
+export function acquire(path: string, root: string, pages: number, heartbeatMs: number): OpenFile {
   const scope = "sqliteq:" + root
   const f = registry.get(path)
   if (f) {
@@ -152,6 +183,13 @@ function acquire(path: string, root: string, pages: number, heartbeatMs: number)
   const file = newFile(path, root, pages, heartbeatMs)
   registry.set(path, file)
   return file
+}
+
+/** @internal Every queue handle of the open files of scope in the registry, closed ones too. */
+export function scopeHandles(scope: string): Queue[] {
+  const out: Queue[] = []
+  for (const f of registry.values()) if (f.scope === scope && !f.closed) out.push(...f.handles.values())
+  return out
 }
 
 /** @internal A file under a new owner id, holding one reference; not in the registry. */
