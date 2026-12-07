@@ -1,0 +1,136 @@
+{
+ "fifo": [
+  {
+   "type": "table",
+   "name": "Tasks",
+   "sql": "CREATE TABLE \"Tasks\" (\n\t\tid INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tdata BLOB NOT NULL,\n\t\tstatus TEXT NOT NULL,\n\t\tack_id TEXT UNIQUE,\n\t\tack BOOLEAN DEFAULT 0,\n\t\tcreated_at TIMESTAMP,\n\t\tupdated_at TIMESTAMP\n\t, job_id TEXT, owner TEXT)"
+  },
+  {
+   "type": "table",
+   "name": "Tasks__sqliteq_cancelled",
+   "sql": "CREATE TABLE \"Tasks__sqliteq_cancelled\" (\n\t\t\tseq INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\tjob_id TEXT NOT NULL UNIQUE,\n\t\t\texpires_at INTEGER NOT NULL\n\t\t)"
+  },
+  {
+   "type": "index",
+   "name": "Tasks__sqliteq_cancelled_expires",
+   "sql": "CREATE INDEX \"Tasks__sqliteq_cancelled_expires\" ON \"Tasks__sqliteq_cancelled\" (expires_at)"
+  },
+  {
+   "type": "index",
+   "name": "Tasks__sqliteq_job_id",
+   "sql": "CREATE UNIQUE INDEX \"Tasks__sqliteq_job_id\" ON \"Tasks\" (job_id) WHERE job_id IS NOT NULL"
+  },
+  {
+   "type": "table",
+   "name": "Tasks__sqliteq_jobs",
+   "sql": "CREATE TABLE \"Tasks__sqliteq_jobs\" (\n\t\t\tseq INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\tjob_id TEXT NOT NULL UNIQUE,\n\t\t\tstate TEXT NOT NULL,\n\t\t\terror TEXT,\n\t\t\tresult BLOB,\n\t\t\tfinished_at INTEGER NOT NULL\n\t\t)"
+  },
+  {
+   "type": "index",
+   "name": "Tasks__sqliteq_jobs_group",
+   "sql": "CREATE INDEX \"Tasks__sqliteq_jobs_group\" ON \"Tasks__sqliteq_jobs\" ((state <> 'completed'), finished_at)"
+  },
+  {
+   "type": "table",
+   "name": "Tasks__sqliteq_meta",
+   "sql": "CREATE TABLE \"Tasks__sqliteq_meta\" (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+  },
+  {
+   "type": "index",
+   "name": "Tasks__sqliteq_pending",
+   "sql": "CREATE INDEX \"Tasks__sqliteq_pending\" ON \"Tasks\" (id) WHERE status = 'pending'"
+  },
+  {
+   "type": "trigger",
+   "name": "Tasks__sqliteq_readd",
+   "sql": "CREATE TRIGGER \"Tasks__sqliteq_readd\" AFTER INSERT ON \"Tasks\" WHEN NEW.job_id IS NOT NULL BEGIN\n\t\t\tDELETE FROM \"Tasks__sqliteq_jobs\" WHERE job_id = NEW.job_id;\n\t\t\tDELETE FROM \"Tasks__sqliteq_cancelled\" WHERE job_id = NEW.job_id;\n\t\tEND"
+  },
+  {
+   "type": "trigger",
+   "name": "Tasks__sqliteq_unmark",
+   "sql": "CREATE TRIGGER \"Tasks__sqliteq_unmark\" AFTER INSERT ON \"Tasks__sqliteq_jobs\" BEGIN\n\t\t\tDELETE FROM \"Tasks__sqliteq_cancelled\" WHERE job_id = NEW.job_id;\n\t\tEND"
+  },
+  {
+   "type": "table",
+   "name": "__sqliteq_clock",
+   "sql": "CREATE TABLE __sqliteq_clock (id INTEGER PRIMARY KEY CHECK (id = 1), swept_at INTEGER NOT NULL, moved INTEGER NOT NULL DEFAULT 0)"
+  },
+  {
+   "type": "table",
+   "name": "__sqliteq_owners",
+   "sql": "CREATE TABLE __sqliteq_owners (id TEXT PRIMARY KEY NOT NULL, expires_at INTEGER NOT NULL, shifted INTEGER NOT NULL DEFAULT 0)"
+  },
+  {
+   "type": "table",
+   "name": "sqlite_sequence",
+   "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+  }
+ ],
+ "prio": [
+  {
+   "type": "table",
+   "name": "__sqliteq_clock",
+   "sql": "CREATE TABLE __sqliteq_clock (id INTEGER PRIMARY KEY CHECK (id = 1), swept_at INTEGER NOT NULL, moved INTEGER NOT NULL DEFAULT 0)"
+  },
+  {
+   "type": "table",
+   "name": "__sqliteq_owners",
+   "sql": "CREATE TABLE __sqliteq_owners (id TEXT PRIMARY KEY NOT NULL, expires_at INTEGER NOT NULL, shifted INTEGER NOT NULL DEFAULT 0)"
+  },
+  {
+   "type": "table",
+   "name": "prio",
+   "sql": "CREATE TABLE \"prio\" (\n\t\tid INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\tdata BLOB NOT NULL,\n\t\tstatus TEXT NOT NULL,\n\t\tack_id TEXT UNIQUE,\n\t\tack BOOLEAN DEFAULT 0,\n\t\tcreated_at TIMESTAMP,\n\t\tupdated_at TIMESTAMP\n\t, priority INTEGER NOT NULL DEFAULT 0, job_id TEXT, owner TEXT)"
+  },
+  {
+   "type": "table",
+   "name": "prio__sqliteq_cancelled",
+   "sql": "CREATE TABLE \"prio__sqliteq_cancelled\" (\n\t\t\tseq INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\tjob_id TEXT NOT NULL UNIQUE,\n\t\t\texpires_at INTEGER NOT NULL\n\t\t)"
+  },
+  {
+   "type": "index",
+   "name": "prio__sqliteq_cancelled_expires",
+   "sql": "CREATE INDEX \"prio__sqliteq_cancelled_expires\" ON \"prio__sqliteq_cancelled\" (expires_at)"
+  },
+  {
+   "type": "index",
+   "name": "prio__sqliteq_job_id",
+   "sql": "CREATE UNIQUE INDEX \"prio__sqliteq_job_id\" ON \"prio\" (job_id) WHERE job_id IS NOT NULL"
+  },
+  {
+   "type": "table",
+   "name": "prio__sqliteq_jobs",
+   "sql": "CREATE TABLE \"prio__sqliteq_jobs\" (\n\t\t\tseq INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\tjob_id TEXT NOT NULL UNIQUE,\n\t\t\tstate TEXT NOT NULL,\n\t\t\terror TEXT,\n\t\t\tresult BLOB,\n\t\t\tfinished_at INTEGER NOT NULL\n\t\t)"
+  },
+  {
+   "type": "index",
+   "name": "prio__sqliteq_jobs_group",
+   "sql": "CREATE INDEX \"prio__sqliteq_jobs_group\" ON \"prio__sqliteq_jobs\" ((state <> 'completed'), finished_at)"
+  },
+  {
+   "type": "table",
+   "name": "prio__sqliteq_meta",
+   "sql": "CREATE TABLE \"prio__sqliteq_meta\" (key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
+  },
+  {
+   "type": "index",
+   "name": "prio__sqliteq_pending",
+   "sql": "CREATE INDEX \"prio__sqliteq_pending\" ON \"prio\" (priority, id) WHERE status = 'pending'"
+  },
+  {
+   "type": "trigger",
+   "name": "prio__sqliteq_readd",
+   "sql": "CREATE TRIGGER \"prio__sqliteq_readd\" AFTER INSERT ON \"prio\" WHEN NEW.job_id IS NOT NULL BEGIN\n\t\t\tDELETE FROM \"prio__sqliteq_jobs\" WHERE job_id = NEW.job_id;\n\t\t\tDELETE FROM \"prio__sqliteq_cancelled\" WHERE job_id = NEW.job_id;\n\t\tEND"
+  },
+  {
+   "type": "trigger",
+   "name": "prio__sqliteq_unmark",
+   "sql": "CREATE TRIGGER \"prio__sqliteq_unmark\" AFTER INSERT ON \"prio__sqliteq_jobs\" BEGIN\n\t\t\tDELETE FROM \"prio__sqliteq_cancelled\" WHERE job_id = NEW.job_id;\n\t\tEND"
+  },
+  {
+   "type": "table",
+   "name": "sqlite_sequence",
+   "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+  }
+ ]
+}
